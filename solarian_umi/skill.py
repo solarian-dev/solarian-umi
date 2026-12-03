@@ -1239,6 +1239,7 @@ class UMISkill(Skill):
             )
 
         n_planned = len(this_target_poses)
+        planned_poses = this_target_poses.copy()
         now = synced_time()
         this_target_poses, action_timestamps = self._prepare_chunk(
             this_target_poses,
@@ -1307,6 +1308,32 @@ class UMISkill(Skill):
             f"gripper {grip_n}/{n_planned} first {grip_lead_ms:+.0f} ms",
         )
         self._dropped_waypoints += n_planned - arm_n
+        # Poses are robot frame, [x y z rx ry rz width] per arm. The sent ones
+        # are the planned chunk's tail, spaced dt_exec, so planned[i] was due
+        # at sent_ts[-1] - (n_planned - 1 - i) * dt_exec.
+        self.trace(
+            "policy",
+            t=now,
+            obs_ts=float(obs_timestamps[-1]),
+            obs_pose=np.concatenate(
+                [obs["robot0_eef_pos"][-1], obs["robot0_eef_rot_axis_angle"][-1]]
+            ),
+            obs_width=obs_m,
+            planned=planned_poses,
+            sent_ts=action_timestamps,
+            sent=this_target_poses,
+            dt_exec=self.policy_dt * self.execution_speed_scale,
+            arm_n=arm_n,
+            gripper_n=grip_n,
+            arm_lead_ms=arm_lead_ms,
+            gripper_lead_ms=grip_lead_ms,
+            buffers_ms=self._t_buffers_ms,
+            prep_ms=prep_ms,
+            predict_ms=predict_ms,
+            encode_ms=timing["encode_ms"],
+            transport_ms=timing["transport_ms"],
+            model_ms=timing["server_ms"],
+        )
         StatusBoard.set(
             f"UMI dropped waypoints ({self.execution_place.value})",
             self._dropped_waypoints,
