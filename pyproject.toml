@@ -1,6 +1,6 @@
 [project]
 name = "solarian-umi"
-version = "0.1.0"
+version = "0.1.1"
 description = "Run and train a UMI diffusion policy. Each task is a yaml in the project's conf/."
 authors = [
     {name = "Raul Garreta", email = "raul@solarian.dev"}
@@ -10,7 +10,7 @@ license = {text = "Apache-2.0"}
 classifiers = ["License :: OSI Approved :: Apache Software License"]
 requires-python = ">=3.10"
 dependencies = [
-    "solarian>=0.1.0",
+    "solarian>=0.8.0",
     "numpy",
     "scipy",
     "opencv-python",
