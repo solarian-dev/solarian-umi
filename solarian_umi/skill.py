@@ -61,6 +61,7 @@ from solarian.services import PolicyClient
 from solarian.services.launch import server_spec
 from solarian.utils.status_board import StatusBoard
 
+from solarian_umi import chunking
 from solarian_umi.targets import target_keys
 
 from solarian_umi.umi.common.interpolation_util import (
@@ -297,6 +298,46 @@ class UMISkill(Skill):
         self.history_dt = self.policy_dt * self.execution_speed_scale
         self.steps_per_inference = int(cfg.get("steps_per_inference", 6))
         self.discard_actions = bool(cfg.get("discard_actions", False))
+        self.action_horizon = int(self.shape_meta["action"]["horizon"])
+
+        # How a new chunk meets the one executing. Every option off is UMI's
+        # own behaviour; see the smoothing block in the skill template.
+        smoothing = dict(cfg.get("smoothing") or {})
+        self.chunk_blend_s = float(smoothing.get("chunk_blend_s", 0.0))
+        # yaml reads a bare `off` as False.
+        self.rtc = str(smoothing.get("rtc") or "off")
+        self.rtc_beta = smoothing.get("rtc_beta")
+        self.candidates = int(smoothing.get("candidates", 1))
+        self.noise = str(smoothing.get("noise", "fresh"))
+        self.num_inference_steps = smoothing.get("num_inference_steps")
+        self.uint8_images = bool(smoothing.get("uint8_images", False))
+        wanted = {
+            "rtc": self.rtc != "off",
+            "candidates": self.candidates > 1,
+            "noise": self.noise != "fresh",
+            "num_inference_steps": self.num_inference_steps is not None,
+            "uint8_images": self.uint8_images,
+        }
+        # A server that predates an option ignores it as an unknown keyword,
+        # which would measure the baseline under the option's name.
+        unsupported = sorted(
+            name for name, on in wanted.items() if on and name not in (model_info.get("features") or [])
+        )
+        if unsupported:
+            raise RuntimeError(
+                f"{self.params['config']} sets smoothing {unsupported}, which the policy server at "
+                f"{policy_server_url} does not support; update solarian-diffusion where it runs."
+            )
+        logger.info(
+            "Smoothing: blend %.2f s, rtc %s, candidates %d, noise %s, DDIM steps %s, uint8 images %s",
+            self.chunk_blend_s, self.rtc, self.candidates, self.noise,
+            self.num_inference_steps or "server default", self.uint8_images,
+        )
+        #: The arm's schedule as this skill sent it: synced deadlines and
+        #: ``[x y z rx ry rz width]`` per arm in policy units.
+        self._sent_ts = np.empty(0)
+        self._sent = np.empty((0, 7 * len(self.arms_config)))
+        self._predict_ms = LatencyEma()
 
         # Observation latency is gone from here on purpose: each module
         # subtracts its own ``receive_latency`` when it stamps, so the
@@ -327,6 +368,7 @@ class UMISkill(Skill):
         self.letterbox_to_square = bool(cfg.get("letterbox_to_square", False))
 
         obs_meta = self.shape_meta["obs"]
+        self._rgb_keys = [key for key, attr in obs_meta.items() if attr.get("type") == "rgb"]
         self.camera_horizon = int(obs_meta["camera0_rgb"]["horizon"])
         self.arm_horizon = int(obs_meta["robot0_eef_pos"]["horizon"])
         self.gripper_horizon = int(obs_meta["robot0_gripper_width"]["horizon"])
@@ -691,12 +733,20 @@ class UMISkill(Skill):
             out_path = path.with_name(path.stem + suffix + path.suffix)
         self._write_rgb_strip(out_path, frames)
 
-    def _dump_policy_obs(self, obs_dict_np: dict, raw_action, env_obs: dict) -> None:
-        """One ``.npz`` per inference for solarian_base's ``scripts/diagnose``.
+    def _dump_policy_obs(
+        self, obs_dict_np: dict, raw_action, env_obs: dict, t_request: float, predict_ms: float
+    ) -> None:
+        """One ``.npz`` per inference, for solarian_base's ``scripts/diagnose``
+        and ``solarian umi-replay-chunks``.
 
-        ``obs.<key>`` is exactly what the policy server received, ``raw_action``
-        the chunk it returned, ``eef_pose`` the current TCP pose (position m +
-        rotation vector) in the robot base frame. Each run writes into a
+        ``obs.<key>`` is the observation the policy server was asked about
+        (images as 0-1 floats whatever went on the wire), ``raw_action`` the
+        chunk it returned, ``eef_pose`` the current TCP pose (position m +
+        rotation vector) in the robot base frame and ``eef_poses`` every
+        arm's. ``t_request`` is the synced time the request left and
+        ``predict_ms`` how long it took; with ``dt_exec``, ``action_latency``
+        and ``action_pose_repr`` they let the replay ask each chunk to agree
+        with the one before it as this run would have. Each run writes into a
         subfolder named by the time of its first inference.
         """
         if self._policy_obs_dump_dir is None:
@@ -710,7 +760,16 @@ class UMISkill(Skill):
             eef_pose=np.concatenate(
                 [env_obs["robot0_eef_pos"][-1], env_obs["robot0_eef_rot_axis_angle"][-1]]
             ),
+            eef_poses=np.stack([
+                np.concatenate([env_obs[f"robot{i}_eef_pos"][-1], env_obs[f"robot{i}_eef_rot_axis_angle"][-1]])
+                for i in range(len(self.arms_config))
+            ]),
             timestamp=float(env_obs["timestamp"][-1]),
+            t_request=t_request,
+            predict_ms=predict_ms,
+            dt_exec=self.policy_dt * self.execution_speed_scale,
+            action_latency=self.arm_action_latency,
+            action_pose_repr=str(self.action_pose_repr),
         )
         self._policy_obs_dump_count += 1
 
@@ -1179,13 +1238,25 @@ class UMISkill(Skill):
         )
 
         self._dump_policy_input_image(obs_dict_np, env_obs=obs)
+        kwargs, prev = self._predict_kwargs(obs)
+        wire_obs = obs_dict_np
+        if self.uint8_images:
+            # Lossless: the frames were uint8 before they were divided by 255.
+            wire_obs = {
+                **obs_dict_np,
+                **{key: np.round(obs_dict_np[key] * 255.0).astype(np.uint8) for key in self._rgb_keys},
+            }
         prep_ms = (time.perf_counter() - t_start) * 1000.0 - self._t_buffers_ms
 
+        t_request = synced_time()
         t_predict = time.perf_counter()
-        _, raw_action = self.policy_client.predict_with_raw(obs_dict_np)
+        reply = self.policy_client.predict_full(wire_obs, **kwargs)
         predict_ms = (time.perf_counter() - t_predict) * 1000.0
+        self._predict_ms.update(predict_ms)
+        raw_action = reply["raw_action"]
+        info = reply["info"] or {}
         if self.dump_policy_obs:
-            self._dump_policy_obs(obs_dict_np, raw_action, env_obs=obs)
+            self._dump_policy_obs(obs_dict_np, raw_action, env_obs=obs, t_request=t_request, predict_ms=predict_ms)
         action = get_real_umi_action(raw_action, obs, self.action_pose_repr)
         cmd_m = float(action[0, 6]) if action.size else float("nan")
         obs_m = float(obs["robot0_gripper_width"][-1])
@@ -1245,6 +1316,18 @@ class UMISkill(Skill):
             this_target_poses,
             float(obs_timestamps[-1]),
             now,
+        )
+        dt_exec = self.policy_dt * self.execution_speed_scale
+        to_arm = reachable(action_timestamps, self.arm_action_latency, now)
+        blend_n = 0
+        if self.chunk_blend_s > 0.0 and len(self._sent_ts) and to_arm.any():
+            this_target_poses, blend_n = chunking.hand_over(
+                self._sent_ts, self._sent, action_timestamps, this_target_poses,
+                t0=float(action_timestamps[to_arm][0]), span=self.chunk_blend_s,
+            )
+        self._sent_ts, self._sent = chunking.remember(
+            self._sent_ts, self._sent, action_timestamps[to_arm], this_target_poses[to_arm],
+            keep_s=self.action_horizon * dt_exec,
         )
 
         waypoints = self.exec_actions(
@@ -1310,7 +1393,8 @@ class UMISkill(Skill):
         self._dropped_waypoints += n_planned - arm_n
         # Poses are robot frame, [x y z rx ry rz width] per arm. The sent ones
         # are the planned chunk's tail, spaced dt_exec, so planned[i] was due
-        # at sent_ts[-1] - (n_planned - 1 - i) * dt_exec.
+        # at sent_ts[-1] - (n_planned - 1 - i) * dt_exec; with chunk_blend_s,
+        # the first blend_n of them are shifted onto the previous schedule.
         self.trace(
             "policy",
             t=now,
@@ -1322,7 +1406,12 @@ class UMISkill(Skill):
             planned=planned_poses,
             sent_ts=action_timestamps,
             sent=this_target_poses,
-            dt_exec=self.policy_dt * self.execution_speed_scale,
+            dt_exec=dt_exec,
+            blend_n=blend_n,
+            prefix_delay=prev.delay if prev is not None else -1,
+            prefix_overlap=prev.overlap if prev is not None else -1,
+            rtc_residual=float(info.get("rtc_frozen_residual", float("nan"))),
+            bid_choice=int(info.get("bid_choice", -1)),
             arm_n=arm_n,
             gripper_n=grip_n,
             arm_lead_ms=arm_lead_ms,
@@ -1352,6 +1441,42 @@ class UMISkill(Skill):
             float(self.arms_config[0]["height_threshold"]),
         )
         return waypoints
+
+    def _predict_kwargs(self, obs: dict) -> tuple[dict, chunking.Prefix | None]:
+        """The policy server's options for this inference, and the sent schedule they carry.
+
+        Real-time chunking and choosing between candidates both need the
+        chunk the arm is executing, expressed as the model's own actions at
+        the indices of the chunk this observation will produce. The chunk is
+        expected back one average request from now.
+        """
+        kwargs: dict = {}
+        if self.noise != "fresh":
+            kwargs["noise"] = self.noise
+        if self.num_inference_steps is not None:
+            kwargs["num_inference_steps"] = int(self.num_inference_steps)
+        if self.rtc == "off" and self.candidates == 1:
+            return kwargs, None
+        prev = chunking.prefix(
+            self._sent_ts, self._sent, obs,
+            horizon=self.action_horizon,
+            dt_exec=self.policy_dt * self.execution_speed_scale,
+            arrival=synced_time() + self._predict_ms.ema_ms / 1000.0,
+            action_latency=self.arm_action_latency,
+            action_pose_repr=self.action_pose_repr,
+        )
+        if prev is None:
+            return kwargs, None
+        kwargs.update(
+            prev_action=prev.raw,
+            inference_delay=prev.delay,
+            prefix_horizon=prev.overlap,
+            masking=self.rtc,
+            candidates=self.candidates,
+        )
+        if self.rtc_beta is not None:
+            kwargs["beta"] = float(self.rtc_beta)
+        return kwargs, prev
 
     def _module_chunk(
         self, timestamps: np.ndarray, latency: float, now: float

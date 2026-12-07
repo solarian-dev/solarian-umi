@@ -220,3 +220,33 @@ def get_real_umi_action(
 
     env_action = np.concatenate(env_action, axis=-1)
     return env_action
+
+
+def get_real_umi_raw_action(
+        env_action: np.ndarray,
+        env_obs: Dict[str, np.ndarray],
+        action_pose_repr: str='abs'
+    ) -> np.ndarray:
+    """The inverse of :func:`get_real_umi_action`: world poses back into the model's actions.
+
+    ``env_action`` is ``(N, 7 * n_robots)``, ``[x y z rx ry rz width]`` per
+    robot; the result is ``(N, 10 * n_robots)``, expressed against the same
+    current pose in ``env_obs`` that the model's output is.
+    """
+    n_robots = int(env_action.shape[-1] // 7)
+    raw = list()
+    for robot_idx in range(n_robots):
+        pose_mat = pose_to_mat(np.concatenate([
+            env_obs[f'robot{robot_idx}_eef_pos'][-1],
+            env_obs[f'robot{robot_idx}_eef_rot_axis_angle'][-1]
+        ], axis=-1))
+        start = robot_idx * 7
+        action_mat = pose_to_mat(env_action[..., start:start+6])
+        rel_mat = convert_pose_mat_rep(
+            action_mat,
+            base_pose_mat=pose_mat,
+            pose_rep=action_pose_repr,
+            backward=False)
+        raw.append(mat_to_pose10d(rel_mat))
+        raw.append(env_action[..., start+6:start+7])
+    return np.concatenate(raw, axis=-1)

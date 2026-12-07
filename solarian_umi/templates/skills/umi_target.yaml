@@ -84,6 +84,36 @@ execution_speed_scale: 1.5
 steps_per_inference: 12
 discard_actions: false
 
+# ---- Smoothing: how a new chunk meets the one executing ----------------
+# All off is UMI's own behaviour. Turn one on at a time and judge it with
+# `solarian analyze-policy 'compare=[<before>,<after>]'`, which lists the
+# settings that changed. The arm's own half is splice_from and
+# pose_interpolation in its module yaml. Check rtc, candidates and noise
+# offline first: `solarian umi-replay-chunks` on a dump_policy_obs run.
+smoothing:
+  # Seconds over which the arm eases from the schedule already sent onto a
+  # new chunk, starting from its pose and speed; 0 switches at once.
+  chunk_blend_s: 0.0
+  # Real-time chunking on the policy server: generate each chunk to agree
+  # with the one executing. soft and hard steer the sampler by guidance, as
+  # the paper does; inpaint and inpaint_hard write the executing schedule
+  # into each denoising step, for a model guidance cannot move. off,
+  # soft, hard, linear, ones, inpaint or inpaint_hard.
+  rtc: off
+  # RTC's guidance limit; empty is the paper's 5.
+  rtc_beta:
+  # Sample this many chunks and keep the one closest to the one executing
+  # (bidirectional decoding). Costs GPU batch time only.
+  candidates: 1
+  # fresh draws new noise per chunk; episode starts every chunk of an
+  # episode from the same noise, so chunks differ only where the scene did.
+  noise: fresh
+  # DDIM steps per chunk; empty keeps the server's. Fewer cut model time.
+  num_inference_steps:
+  # Send images as bytes rather than floats: a quarter of the payload,
+  # identical to the policy. Needs a server that lists uint8_images.
+  uint8_images: false
+
 # ---- Observation history ---------------------------------------------
 # Observation latencies are not here. Each module subtracts its own
 # receive_latency when it stamps a reading, so the timestamps this skill sees

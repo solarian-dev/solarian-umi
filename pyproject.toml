@@ -10,7 +10,7 @@ license = {text = "Apache-2.0"}
 classifiers = ["License :: OSI Approved :: Apache Software License"]
 requires-python = ">=3.10"
 dependencies = [
-    "solarian>=0.8.0",
+    "solarian>=0.9.0",
     "numpy",
     "scipy",
     "opencv-python",
@@ -30,6 +30,7 @@ umi = "solarian_umi.trainer:UmiTrainer"
 umi-slam = "solarian_umi.commands.slam:UmiSlamCommand"
 umi-calibrate-lumi = "solarian_umi.commands.calibrate_lumi:UmiCalibrateLumiCommand"
 calibrate-umi-camera = "solarian_umi.commands.calibrate_umi_camera:CalibrateUmiCameraCommand"
+umi-replay-chunks = "solarian_umi.commands.replay_chunks:UmiReplayChunksCommand"
 
 [project.optional-dependencies]
 slam = [

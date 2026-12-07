@@ -142,6 +142,11 @@ def test_dump_policy_obs_writes_one_npz_per_inference_in_a_run_folder(tmp_path):
     skill.dump_policy_obs = str(tmp_path / "obs")
     skill._policy_obs_dump_dir = None
     skill._policy_obs_dump_count = 0
+    skill.arms_config = [{}]
+    skill.policy_dt = 0.1
+    skill.execution_speed_scale = 1.0
+    skill.arm_action_latency = 0.05
+    skill.action_pose_repr = "relative"
     obs_dict = {
         "camera0_rgb": np.full((1, 3, 224, 224), 0.5, np.float32),
         "bbox": np.array([[72, 99, 85, 116]], np.float32),
@@ -154,8 +159,8 @@ def test_dump_policy_obs_writes_one_npz_per_inference_in_a_run_folder(tmp_path):
     }
     raw = np.ones((16, 10), np.float32)
 
-    skill._dump_policy_obs(obs_dict, raw, env_obs=env_obs)
-    skill._dump_policy_obs(obs_dict, raw, env_obs=env_obs)
+    skill._dump_policy_obs(obs_dict, raw, env_obs=env_obs, t_request=1.6, predict_ms=180.0)
+    skill._dump_policy_obs(obs_dict, raw, env_obs=env_obs, t_request=2.6, predict_ms=175.0)
 
     runs = list((tmp_path / "obs").iterdir())
     assert len(runs) == 1 and runs[0].is_dir()
@@ -166,7 +171,11 @@ def test_dump_policy_obs_writes_one_npz_per_inference_in_a_run_folder(tmp_path):
         np.testing.assert_array_equal(z["obs.camera0_rgb"], obs_dict["camera0_rgb"])
         np.testing.assert_array_equal(z["raw_action"], raw)
         np.testing.assert_allclose(z["eef_pose"], [0.30, -0.05, 0.12, 3.1, 0.0, 0.1])
+        np.testing.assert_allclose(z["eef_poses"], [[0.30, -0.05, 0.12, 3.1, 0.0, 0.1]])
         assert float(z["timestamp"]) == 1.1
+        assert (float(z["t_request"]), float(z["predict_ms"])) == (1.6, 180.0)
+        assert (float(z["dt_exec"]), float(z["action_latency"])) == (0.1, 0.05)
+        assert str(z["action_pose_repr"]) == "relative"
 
 
 def _pipeline_skill(*, letterbox: bool = True):
