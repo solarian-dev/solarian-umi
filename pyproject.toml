@@ -1,6 +1,6 @@
 [project]
 name = "solarian-umi"
-version = "0.1.1"
+version = "0.2.0"
 description = "Run and train a UMI diffusion policy. Each task is a yaml in the project's conf/."
 authors = [
     {name = "Raul Garreta", email = "raul@solarian.dev"}
